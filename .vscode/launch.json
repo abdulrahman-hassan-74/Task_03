@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Panda Attach GDB (3333)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/cmake-build-debug/stm32f103-rtos-template.elf",
+            "cwd": "${workspaceFolder}",
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/SBE third year/Embedded/arm-gnu-toolchain-15.3.rel2-mingw-w64-x86_64-arm-none-eabi/bin/arm-none-eabi-gdb.exe",
+            "miDebuggerServerAddress": "localhost:3333",
+            "postRemoteConnectCommands": [
+                { "text": "monitor reset halt" },
+                { "text": "load" },
+                { "text": "monitor reset halt" }
+            ],
+            "stopAtEntry": false
+        }
+    ]
+}

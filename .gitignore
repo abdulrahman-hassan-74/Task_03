@@ -1,0 +1,81 @@
+# ==========================================
+# CLion / JetBrains IDE Configurations
+# ==========================================
+.idea/
+# Optional: If you want to share your shared Run/Debug configurations with your team, 
+# uncomment the two lines below:
+# !.idea/runConfigurations/
+# !.idea/icon.png
+
+# Avoid tracking user-specific or high-churn IDE metadata
+*.iml
+*.iws
+*.ipr
+
+# ==========================================
+# CMake & Build Directories
+# ==========================================
+# CLion default build directories
+cmake-build-debug/
+cmake-build-release/
+cmake-build-*/
+
+# Generic build paths
+build/
+Build/
+
+# CMake artifacts if generating in-tree manually
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+CMakeUserPresets.json
+
+# ==========================================
+# Compiled Binaries and Objects (C/C++)
+# ==========================================
+# Objects and Precompiled Headers
+*.o
+*.obj
+*.slo
+*.lo
+*.gch
+*.pch
+
+# Static and Dynamic Libraries
+*.a
+*.lib
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Debugger files
+*.pdb
+*.ilk
+*.dSYM/
+
+# ==========================================
+# Package Managers & Local Tools (Optional)
+# ==========================================
+# vcpkg / Conan local folders
+vcpkg_installed/
+.conan/
+
+# OS-specific clutter
+.DS_Store
+Thumbs.db
+.run/
