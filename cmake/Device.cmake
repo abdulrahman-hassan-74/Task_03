@@ -1,6 +1,6 @@
 set(DEVICE                  STM32F103x8 CACHE STRING "Select your device")
 set(EXTERNAL_CLOCK          8000000 CACHE STRING "HSE frequency in Hz")
-option(USE_HAL "Enable HAL" OFF) # ON|OFF
+option(USE_HAL "Enable HAL" ON) # ON|OFF
 
 set(SERIES_CPU        cortex-m3)
 include(cmake/MappedTarget.cmake)

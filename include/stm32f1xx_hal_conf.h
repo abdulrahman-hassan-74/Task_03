@@ -2,14 +2,18 @@
 #define STM32F1XX_HAL_CONF_H
 
 #define HAL_MODULE_ENABLED
+
 #define HAL_CORTEX_MODULE_ENABLED
 #define HAL_GPIO_MODULE_ENABLED
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_FLASH_MODULE_ENABLED
+#define HAL_ADC_MODULE_ENABLED
+
 
 #ifndef HSE_VALUE
 #define HSE_VALUE 8000000U
 #endif
+
 #define HSE_STARTUP_TIMEOUT 100U
 #define HSI_VALUE 8000000U
 #define LSI_VALUE 40000U
@@ -20,10 +24,16 @@
 #define USE_RTOS 0U
 #define PREFETCH_ENABLE 1U
 
+
+/* HAL Module Headers */
+
 #include "stm32f1xx_hal_rcc.h"
 #include "stm32f1xx_hal_gpio.h"
 #include "stm32f1xx_hal_cortex.h"
 #include "stm32f1xx_hal_flash.h"
+#include "stm32f1xx_hal_adc.h"
+#include "stm32f1xx_hal_adc_ex.h"
+
 #define assert_param(expr) ((void)0U)
 
 #endif
