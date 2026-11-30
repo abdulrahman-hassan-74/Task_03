@@ -20,6 +20,9 @@ if(USE_HAL)
             "${HAL_SOURCE_DIR}/stm32f1xx_hal_rcc_ex.c"
             "${HAL_SOURCE_DIR}/stm32f1xx_hal_flash.c"
             "${HAL_SOURCE_DIR}/stm32f1xx_hal_flash_ex.c"
+
+            "${HAL_SOURCE_DIR}/stm32f1xx_hal_adc.c"
+            "${HAL_SOURCE_DIR}/stm32f1xx_hal_adc_ex.c"
     )
 endif ()
 
