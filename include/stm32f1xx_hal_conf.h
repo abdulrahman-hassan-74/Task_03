@@ -7,7 +7,9 @@
 #define HAL_GPIO_MODULE_ENABLED
 #define HAL_RCC_MODULE_ENABLED
 #define HAL_FLASH_MODULE_ENABLED
+#define HAL_DMA_MODULE_ENABLED
 #define HAL_ADC_MODULE_ENABLED
+#define HAL_TIM_MODULE_ENABLED
 
 
 #ifndef HSE_VALUE
@@ -31,8 +33,12 @@
 #include "stm32f1xx_hal_gpio.h"
 #include "stm32f1xx_hal_cortex.h"
 #include "stm32f1xx_hal_flash.h"
+#include "stm32f1xx_hal_dma.h"
 #include "stm32f1xx_hal_adc.h"
 #include "stm32f1xx_hal_adc_ex.h"
+#include "stm32f1xx_hal_tim.h"
+#include "stm32f1xx_hal_tim_ex.h"
+
 
 #define assert_param(expr) ((void)0U)
 

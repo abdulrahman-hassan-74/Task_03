@@ -42,7 +42,14 @@ endif()
 
 # Executable files
 add_executable(${EXECUTABLE} ${SOURCE_LIST} "${STARTUP_BASE_DIR}/${SERIES_FOLDER}/${MAPPED_DEVICE}.s"
-        Drivers/Thermal_ECU/Thermal_ECU.h)
+        Drivers/Thermal_ECU/Thermal_ECU.h
+        src/stm32f1xx_it.c
+        Drivers/LCD/LCD.c
+        Drivers/LCD/LCD.h
+        Drivers/Temp_Filter/Temp_Filter.c
+        Drivers/Temp_Filter/Temp_Filter.h
+        Drivers/PWM/PWM.c
+        Drivers/PWM/PWM.h)
 set_source_files_properties("${STARTUP_BASE_DIR}/${SERIES_FOLDER}/${MAPPED_DEVICE}.s"
         PROPERTIES OBJECT_DEPENDS "${STARTUP_BASE_DIR}/startup_common.s")
 # Include

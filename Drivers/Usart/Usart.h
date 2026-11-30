@@ -1,3 +1,4 @@
+
 #ifndef USART_H
 #define USART_H
 
@@ -6,15 +7,22 @@
 #define Tx_OK  0U
 #define Tx_NOK 1U
 
-/* Call Rcc_Init first. USART1 uses PA9 TX / PA10 RX, 9600 baud, 8N1.
- * Polling only: no interrupts, DMA or software receive buffer. */
+/* Initialize USART1: PA9 TX / PA10 RX, 9600 baud, 8N1. */
 void Usart1_Init(void);
 
-/* Returns Tx_NOK if TXE is not ready; Tx_OK after the byte has left the pin. */
+/* Transmit functions */
 uint8 Usart1_TransmitByte(uint8 Byte);
 void Usart1_TransmitString(const char *Str);
 
-/* Waits for a received byte. Keep the section-8 spelling for compatibility. */
+/* Non-blocking receive:
+ * Returns 1 if a byte was read, otherwise returns 0.
+ */
+uint8 Usart1_ReadByteNonBlocking(uint8 *Byte);
+
+/* Returns and clears the RX buffer overflow flag. */
+uint8 Usart1_GetAndClearRxOverflow(void);
+
+/* Blocking receive, retained for backward compatibility. */
 uint8 Usart1_RecieveByte(void);
 
 #endif
