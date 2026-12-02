@@ -34,6 +34,7 @@
 #include "stm32f1xx_hal_cortex.h"
 #include "stm32f1xx_hal_flash.h"
 #include "stm32f1xx_hal_dma.h"
+
 #include "stm32f1xx_hal_adc.h"
 #include "stm32f1xx_hal_adc_ex.h"
 #include "stm32f1xx_hal_tim.h"
