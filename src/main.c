@@ -19,6 +19,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 
 /* =========================================================
  * Configuration
@@ -40,6 +42,7 @@
 #define UART_COMMAND_BUFFER_SIZE    64U
 
 #define RELAY1_PIN                  5U
+#define FAULT_BUTTON_PIN             GPIO_PIN_11  /* Panda Direct Mode SW1 = PB11 */
 #define INVALID_CHANNEL             0xFFU
 
 /* =========================================================
@@ -54,6 +57,7 @@ ADC_HandleTypeDef hadc1;
 
 static QueueHandle_t snapshotQueue;
 static SemaphoreHandle_t simInputMutex;
+static SemaphoreHandle_t uartTxMutex;
 
 static TaskHandle_t acquisitionTaskHandle = NULL;
 
@@ -74,6 +78,29 @@ static float coolingHighTemp = DEFAULT_COOLING_HIGH_TEMP;
 
 /* Set once an emergency fault is injected. It remains latched. */
 static volatile uint8 faultActive = 0U;
+static volatile uint8 uartEmergencyBookkeepingPending = 0U;
+
+/* System operating modes. */
+typedef enum
+{
+    SYSTEM_MODE_NORMAL = 0U,
+    SYSTEM_MODE_FAULT
+} SystemMode_t;
+
+/* Shared telemetry data between application tasks. */
+typedef struct
+{
+    float coolingDemand;
+    SystemMode_t systemMode;
+    uint32 faultCounter;
+} TelemetryState_t;
+
+static volatile TelemetryState_t telemetryState =
+{
+    0.0f,
+    SYSTEM_MODE_NORMAL,
+    0U
+};
 
 /* =========================================================
  * Function Prototypes
@@ -81,14 +108,19 @@ static volatile uint8 faultActive = 0U;
 
 static void App_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_FaultButton_Init(void);
 
 static void AcquisitionTask(void *argument);
 static void ControlTask(void *argument);
 static void LcdDisplayTask(void *argument);
 static void UartCommandTask(void *argument);
+static void TelemetryTask(void *argument);
+static void UartTransmitString(const char *text);
 
 static void ProcessUartCommand(const char *command);
 static void EmergencyFault(void);
+static void UartEmergencyCallback(void);
+static void UartEmergencyBookkeeping(void);
 
 static void Error_Handler(void);
 
@@ -119,11 +151,11 @@ int main(void)
     /* Initialize board buzzer pin and keep buzzer OFF. */
     Panda_DisableBuzzer();
 
-    /* Initialize UART1: 9600 baud, 8 data bits, no parity, 1 stop bit. */
-    Usart1_Init();
-
     /* Initialize ADC1 channel 0 on PA0. */
     MX_ADC1_Init();
+
+    /* Initialize Panda keypad Direct Mode SW1 as emergency fault input (PB11). */
+
 
     /* Initialize PWM on PA2 - TIM2 Channel 3. */
     Pwm_Init();
@@ -142,7 +174,13 @@ int main(void)
     );
     Gpio_WritePin(PANDA_RED2_PORT, PANDA_RED2_PIN, LOW);
 
+    /* Register callback before enabling the USART1 RX interrupt. */
+    Usart1_SetEmergencyCallback(UartEmergencyCallback);
+    Usart1_Init();
+
     App_Init();
+
+    MX_FaultButton_Init();
 
     vTaskStartScheduler();
 
@@ -188,6 +226,31 @@ static void MX_ADC1_Init(void)
     {
         Error_Handler();
     }
+}
+
+/* =========================================================
+ * Emergency Fault Button Initialization
+ * Panda Rev1 Keypad Direct Mode: SW1 -> PB11 (active LOW)
+ * ========================================================= */
+
+static void MX_FaultButton_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_AFIO_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    GPIO_InitStruct.Pin = FAULT_BUTTON_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    HAL_NVIC_SetPriority(
+        EXTI15_10_IRQn,
+        configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
+        0U
+    );
+    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 }
 
 /* =========================================================
@@ -255,6 +318,14 @@ static void App_Init(void)
         Error_Handler();
     }
 
+    /* Serialize UART transmissions from command responses and telemetry. */
+    uartTxMutex = xSemaphoreCreateMutex();
+
+    if (uartTxMutex == NULL)
+    {
+        Error_Handler();
+    }
+
     /* Create one independent filter instance per channel. */
     for (i = 0U; i < TEMP_CHANNELS_COUNT; i++)
     {
@@ -318,6 +389,21 @@ static void App_Init(void)
         512U,
         NULL,
         tskIDLE_PRIORITY + 3U,
+        NULL
+    );
+
+    if (status != pdPASS)
+    {
+        Error_Handler();
+    }
+
+    /* Create Telemetry Task: publish the latest snapshot every 100ms. */
+    status = xTaskCreate(
+        TelemetryTask,
+        "Telemetry",
+        256U,
+        NULL,
+        tskIDLE_PRIORITY + 1U,
         NULL
     );
 
@@ -438,6 +524,18 @@ static void AcquisitionTask(void *argument)
             }
         }
 
+        if (maxFound != 0U)
+        {
+            snapshot.maxTemperature =
+                snapshot.temperature[snapshot.maxChannel];
+        }
+        else
+        {
+            snapshot.maxTemperature = 0.0f;
+        }
+
+
+
         /* Timestamp in FreeRTOS ticks. */
         snapshot.timestamp = (uint32)xTaskGetTickCount();
 
@@ -489,7 +587,7 @@ static void ControlTask(void *argument)
 
                 /* Calculate cooling demand using linear mapping. */
                 if (maxTemperature <= localLowTemp)
-                {SE
+                {
                     coolingDemand = 0.0f;
                 }
                 else if (maxTemperature >= localHighTemp)
@@ -504,6 +602,10 @@ static void ControlTask(void *argument)
                 }
 
                 dutyPercent = (uint8)coolingDemand;
+
+                taskENTER_CRITICAL();
+                telemetryState.coolingDemand = coolingDemand;
+                taskEXIT_CRITICAL();
 
                 /* Update PWM duty cycle. */
                 Pwm_SetDuty(dutyPercent);
@@ -539,6 +641,19 @@ static void ControlTask(void *argument)
 }
 
 /* =========================================================
+ * UART TX helper
+ * Protects complete messages from interleaving between tasks.
+ * ========================================================= */
+static void UartTransmitString(const char *text)
+{
+    if (xSemaphoreTake(uartTxMutex, portMAX_DELAY) == pdTRUE)
+    {
+        Usart1_TransmitString(text);
+        xSemaphoreGive(uartTxMutex);
+    }
+}
+
+/* =========================================================
  * UART Command Task
  * Receives CRLF-terminated commands from the USART ring buffer.
  * ========================================================= */
@@ -554,12 +669,15 @@ static void UartCommandTask(void *argument)
 
     for (;;)
     {
+        /* Apply deferred telemetry bookkeeping for an ISR-triggered fault. */
+        UartEmergencyBookkeeping();
+
         /* If bytes were lost, discard the partial command. */
         if (Usart1_GetAndClearRxOverflow() != 0U)
         {
             index = 0U;
             discardLine = 1U;
-            Usart1_TransmitString("NACK RX_OVERFLOW\r\n");
+            UartTransmitString("NACK RX_OVERFLOW\r\n");
         }
 
         /* Drain all currently available bytes. */
@@ -600,7 +718,7 @@ static void UartCommandTask(void *argument)
                     /* Command too long: ignore until the next line ending. */
                     index = 0U;
                     discardLine = 1U;
-                    Usart1_TransmitString("NACK COMMAND_TOO_LONG\r\n");
+                    UartTransmitString("NACK COMMAND_TOO_LONG\r\n");
                 }
             }
         }
@@ -611,6 +729,81 @@ static void UartCommandTask(void *argument)
 }
 
 /* =========================================================
+ * Telemetry Task
+ * Period: 100ms
+ * Sends the latest coherent temperature snapshot over UART1.
+ * ========================================================= */
+static void TelemetryTask(void *argument)
+{
+    TickType_t lastWakeTime;
+    TemperatureSnapshot_t snapshot;
+    char telemetry[192];
+
+    float localCoolingDemand;
+    SystemMode_t localSystemMode;
+    uint32 localFaultCounter;
+
+    (void)argument;
+    lastWakeTime = xTaskGetTickCount();
+
+    for (;;)
+    {
+        if (xQueuePeek(snapshotQueue, &snapshot, 0U) == pdPASS)
+        {
+            if ((snapshot.maxChannel != INVALID_CHANNEL) &&
+                (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
+                (snapshot.validity[snapshot.maxChannel] != 0U))
+            {
+                /* Read shared telemetry data consistently. */
+                taskENTER_CRITICAL();
+
+                localCoolingDemand = telemetryState.coolingDemand;
+                localSystemMode = telemetryState.systemMode;
+                localFaultCounter = telemetryState.faultCounter;
+
+                taskEXIT_CRITICAL();
+
+                /* Format complete telemetry message. */
+                (void)snprintf(
+                    telemetry,
+                    sizeof(telemetry),
+                    "TEL,TS=%lu,T0=%d,V0=%u,T1=%d,V1=%u,T2=%d,V2=%u,T3=%d,V3=%u,MAX=%d,CH=%u,MODE=%s,DEMAND=%.1f,FAULTS=%lu\r\n",
+                    (unsigned long)snapshot.timestamp,
+                    (int)snapshot.temperature[0],
+                    (unsigned int)snapshot.validity[0],
+                    (int)snapshot.temperature[1],
+                    (unsigned int)snapshot.validity[1],
+                    (int)snapshot.temperature[2],
+                    (unsigned int)snapshot.validity[2],
+                    (int)snapshot.temperature[3],
+                    (unsigned int)snapshot.validity[3],
+                    (int)snapshot.maxTemperature,
+                    (unsigned int)(snapshot.maxChannel + 1U),
+                    (localSystemMode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL",
+                    (double)localCoolingDemand,
+                    (unsigned long)localFaultCounter
+                );
+            }
+            else
+            {
+                (void)snprintf(
+                    telemetry,
+                    sizeof(telemetry),
+                    "TEL,TS=%lu,NO_VALID_CHANNEL\r\n",
+                    (unsigned long)snapshot.timestamp
+                );
+            }
+
+            UartTransmitString(telemetry);
+        }
+
+        vTaskDelayUntil(
+            &lastWakeTime,
+            pdMS_TO_TICKS(100U)
+        );
+    }
+}
+/* =========================================================
  * Command Parser
  * Supported:
  * SET_LOW <value>
@@ -619,12 +812,47 @@ static void UartCommandTask(void *argument)
  * INJECT_FAULT
  * ========================================================= */
 
+static uint8 ParseFloatValue(const char *text, float *value)
+{
+    char *endPointer;
+    float parsedValue;
+
+    parsedValue = strtof(text, &endPointer);
+
+    if (endPointer == text)
+    {
+        return 0U;
+    }
+
+    if (*endPointer != '\0')
+    {
+        return 0U;
+    }
+
+    if (!isfinite(parsedValue))
+    {
+        return 0U;
+    }
+
+    if ((parsedValue < MIN_ALLOWED_TEMP) ||
+        (parsedValue > MAX_ALLOWED_TEMP))
+    {
+        return 0U;
+    }
+
+    *value = parsedValue;
+
+    return 1U;
+}
+
 static void ProcessUartCommand(const char *command)
 {
     float value;
     unsigned int channel;
-    char extra;
     char response[UART_COMMAND_BUFFER_SIZE + 16U];
+    char *endPointer;
+    unsigned long parsedChannel;
+    const char *valueText;
 
     /* Emergency fault command. */
     if (strcmp(command, "INJECT_FAULT") == 0)
@@ -637,18 +865,25 @@ static void ProcessUartCommand(const char *command)
             "ACK %s\r\n",
             command
         );
-        Usart1_TransmitString(response);
+
+        UartTransmitString(response);
         return;
     }
 
-    /* Change LOW threshold only if the new value remains below HIGH. */
-    if (sscanf(command, "SET_LOW %f %c", &value, &extra) == 1)
+    /* SET_LOW command. */
+    if (strncmp(command, "SET_LOW ", 8U) == 0)
     {
+        valueText = command + 8U;
+
+        if (ParseFloatValue(valueText, &value) == 0U)
+        {
+            UartTransmitString("NACK INVALID_LOW\r\n");
+            return;
+        }
+
         taskENTER_CRITICAL();
 
-        if ((value >= MIN_ALLOWED_TEMP) &&
-            (value <= MAX_ALLOWED_TEMP) &&
-            (value < coolingHighTemp))
+        if (value < coolingHighTemp)
         {
             coolingLowTemp = value;
             taskEXIT_CRITICAL();
@@ -663,21 +898,31 @@ static void ProcessUartCommand(const char *command)
         else
         {
             taskEXIT_CRITICAL();
-            (void)snprintf(response, sizeof(response), "NACK INVALID_LOW\r\n");
+            (void)snprintf(
+                response,
+                sizeof(response),
+                "NACK INVALID_LOW\r\n"
+            );
         }
 
-        Usart1_TransmitString(response);
+        UartTransmitString(response);
         return;
     }
 
-    /* Change HIGH threshold only if the new value remains above LOW. */
-    if (sscanf(command, "SET_HIGH %f %c", &value, &extra) == 1)
+    /* SET_HIGH command. */
+    if (strncmp(command, "SET_HIGH ", 9U) == 0)
     {
+        valueText = command + 9U;
+
+        if (ParseFloatValue(valueText, &value) == 0U)
+        {
+            UartTransmitString("NACK INVALID_HIGH\r\n");
+            return;
+        }
+
         taskENTER_CRITICAL();
 
-        if ((value >= MIN_ALLOWED_TEMP) &&
-            (value <= MAX_ALLOWED_TEMP) &&
-            (value > coolingLowTemp))
+        if (value > coolingLowTemp)
         {
             coolingHighTemp = value;
             taskEXIT_CRITICAL();
@@ -692,21 +937,48 @@ static void ProcessUartCommand(const char *command)
         else
         {
             taskEXIT_CRITICAL();
-            (void)snprintf(response, sizeof(response), "NACK INVALID_HIGH\r\n");
+            (void)snprintf(
+                response,
+                sizeof(response),
+                "NACK INVALID_HIGH\r\n"
+            );
         }
 
-        Usart1_TransmitString(response);
+        UartTransmitString(response);
         return;
     }
 
-    /* Change one of the simulated channels (valid channel numbers: 1-3). */
-    if (sscanf(command, "SET_SIM_CH %u %f %c", &channel, &value, &extra) == 2)
+    /* SET_SIM_CH command. */
+    if (strncmp(command, "SET_SIM_CH ", 11U) == 0)
     {
-        if ((channel < 1U) ||
-            (channel > 3U) ||
-            !(value >= MIN_ALLOWED_TEMP && value <= MAX_ALLOWED_TEMP))
+        valueText = command + 11U;
+
+        parsedChannel = strtoul(valueText, &endPointer, 10);
+
+        if ((endPointer == valueText) ||
+            ((*endPointer != ' ') && (*endPointer != '\t')))
         {
-            Usart1_TransmitString("NACK INVALID_SIM_VALUE\r\n");
+            UartTransmitString("NACK INVALID_SIM_VALUE\r\n");
+            return;
+        }
+
+        if ((parsedChannel < 1U) || (parsedChannel > 3U))
+        {
+            UartTransmitString("NACK INVALID_SIM_VALUE\r\n");
+            return;
+        }
+
+        channel = (unsigned int)parsedChannel;
+
+        /* Skip spaces between channel and temperature. */
+        while ((*endPointer == ' ') || (*endPointer == '\t'))
+        {
+            endPointer++;
+        }
+
+        if (ParseFloatValue(endPointer, &value) == 0U)
+        {
+            UartTransmitString("NACK INVALID_SIM_VALUE\r\n");
             return;
         }
 
@@ -727,13 +999,47 @@ static void ProcessUartCommand(const char *command)
             (void)snprintf(response, sizeof(response), "NACK BUSY\r\n");
         }
 
-        Usart1_TransmitString(response);
+        UartTransmitString(response);
         return;
     }
 
-    /* Unknown command, invalid syntax or extra arguments. */
-    Usart1_TransmitString("NACK UNKNOWN_COMMAND\r\n");
+    /* Unknown command or invalid syntax. */
+    UartTransmitString("NACK UNKNOWN_COMMAND\r\n");
 }
+/* =========================================================
+ * UART emergency callback
+ * Called from USART1_IRQHandler: keep this strictly bounded.
+ * No RTOS API, mutex, formatting, or blocking operation is allowed here.
+ * ========================================================= */
+
+static void UartEmergencyCallback(void)
+{
+    if (faultActive == 0U)
+    {
+        faultActive = 1U;
+        uartEmergencyBookkeepingPending = 1U;
+    }
+
+    /* Assert emergency outputs immediately using atomic GPIO set registers. */
+    GPIOB->BSRR = GPIO_PIN_5 | GPIO_PIN_4; /* Relay1 + buzzer */
+    GPIOA->BSRR = GPIO_PIN_1;              /* Fault LED */
+}
+
+/* Runs in UartCommandTask context, not in interrupt context. */
+static void UartEmergencyBookkeeping(void)
+{
+    taskENTER_CRITICAL();
+
+    if (uartEmergencyBookkeepingPending != 0U)
+    {
+        uartEmergencyBookkeepingPending = 0U;
+        telemetryState.faultCounter++;
+        telemetryState.systemMode = SYSTEM_MODE_FAULT;
+    }
+
+    taskEXIT_CRITICAL();
+}
+
 
 /* =========================================================
  * Emergency Fault Handler
@@ -742,21 +1048,20 @@ static void ProcessUartCommand(const char *command)
 
 static void EmergencyFault(void)
 {
-    /*
-     * Keep the fault latch and all emergency output commands together.
-     * ControlTask uses a matching critical section around its relay write.
-     */
     taskENTER_CRITICAL();
 
-    faultActive = 1U;
+    /* Count only the first activation of the latched fault. */
+    if (faultActive == 0U)
+    {
+        faultActive = 1U;
+        telemetryState.faultCounter++;
+    }
 
-    /* Command Relay1 ON. */
+    telemetryState.systemMode = SYSTEM_MODE_FAULT;
+
+    /* Emergency outputs. */
     Gpio_WritePin(GPIO_B, RELAY1_PIN, HIGH);
-
-    /* Sound buzzer. */
     Gpio_WritePin(PANDA_BUZZER_PORT, PANDA_BUZZER_PIN, HIGH);
-
-    /* Assert fault LED. */
     Gpio_WritePin(PANDA_RED2_PORT, PANDA_RED2_PIN, HIGH);
 
     taskEXIT_CRITICAL();
@@ -837,6 +1142,34 @@ static void LcdDisplayTask(void *argument)
 
         vTaskDelay(pdMS_TO_TICKS(LCD_UPDATE_PERIOD_MS));
     }
+}
+
+/* =========================================================
+ * GPIO EXTI Callback - Emergency Fault Button
+ * Runs in interrupt context: do not call FreeRTOS APIs here.
+ * ========================================================= */
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == FAULT_BUTTON_PIN)
+    {
+        /* Latch the fault so ControlTask cannot turn Relay1 OFF. */
+        faultActive = 1U;
+
+        /* Emergency outputs must be asserted immediately. */
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_SET); /* Relay1 */
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET); /* Buzzer */
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_SET); /* Fault LED */
+    }
+}
+
+/* =========================================================
+ * EXTI15_10 IRQ Handler - PB11 / SW1
+ * Keep this in main.c because this project has no stm32f1xx_it.c.
+ * ========================================================= */
+void EXTI15_10_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(FAULT_BUTTON_PIN);
 }
 
 /* =========================================================

@@ -18,6 +18,48 @@ static volatile uint8 rxHead = 0U;
 static volatile uint8 rxTail = 0U;
 static volatile uint8 rxOverflow = 0U;
 
+/* Bounded recognizer for the exact emergency command line. */
+#define USART1_EMERGENCY_COMMAND "INJECT_FAULT"
+#define USART1_EMERGENCY_COMMAND_LENGTH 12U
+
+static volatile uint8 emergencyMatchIndex = 0U;
+static volatile uint8 emergencyLineInvalid = 0U;
+static void (*emergencyCallback)(void) = NULL;
+
+void Usart1_SetEmergencyCallback(void (*callback)(void))
+{
+    emergencyCallback = callback;
+}
+
+static void Usart1_CheckEmergencyCommand(uint8 receivedByte)
+{
+    if ((receivedByte == '\r') || (receivedByte == '\n'))
+    {
+        if ((emergencyLineInvalid == 0U) &&
+            (emergencyMatchIndex == USART1_EMERGENCY_COMMAND_LENGTH) &&
+            (emergencyCallback != NULL))
+        {
+            emergencyCallback();
+        }
+
+        emergencyMatchIndex = 0U;
+        emergencyLineInvalid = 0U;
+    }
+    else if (emergencyLineInvalid == 0U)
+    {
+        if ((emergencyMatchIndex < USART1_EMERGENCY_COMMAND_LENGTH) &&
+            (receivedByte == (uint8)USART1_EMERGENCY_COMMAND[emergencyMatchIndex]))
+        {
+            emergencyMatchIndex++;
+        }
+        else
+        {
+            /* Reject extra characters, prefixes, and malformed command lines. */
+            emergencyLineInvalid = 1U;
+        }
+    }
+}
+
 
 /* Called once during system initialization. */
 void Usart1_Init(void)
@@ -31,6 +73,8 @@ void Usart1_Init(void)
     rxHead = 0U;
     rxTail = 0U;
     rxOverflow = 0U;
+    emergencyMatchIndex = 0U;
+    emergencyLineInvalid = 0U;
 
     USART1->CR1 = 0U;
     USART1->CR2 = 0U;
@@ -45,8 +89,10 @@ void Usart1_Init(void)
     (void)USART1->SR;
     (void)USART1->DR;
 
-    /* Configure USART1 interrupt priority and enable it. */
-    NVIC_SetPriority(USART1_IRQn, 6U);
+    /* Priority 5 is compatible with FreeRTOS critical-section masking.
+     * This ISR and its callback do not call any FreeRTOS API.
+     */
+    NVIC_SetPriority(USART1_IRQn, 5U);
     NVIC_EnableIRQ(USART1_IRQn);
 
     /* Enable USART, transmitter, receiver and RX interrupt. */
@@ -149,8 +195,8 @@ uint8 Usart1_RecieveByte(void)
 
 
 /* USART1 interrupt handler.
- * The ISR only receives and buffers bytes.
- * Command parsing is performed later in task context.
+ * RX buffering is retained. A bounded recognizer also detects the exact
+ * INJECT_FAULT line and invokes the registered emergency callback.
  */
 void USART1_IRQHandler(void)
 {
@@ -176,6 +222,8 @@ void USART1_IRQHandler(void)
                        USART_SR_FE |
                        USART_SR_NE)) == USART_SR_RXNE)
         {
+            Usart1_CheckEmergencyCommand(receivedByte);
+
             nextHead = (uint8)((rxHead + 1U) &
                                USART1_RX_BUFFER_MASK);
 
@@ -189,6 +237,12 @@ void USART1_IRQHandler(void)
                 /* Buffer full: discard newest byte. */
                 rxOverflow = 1U;
             }
+        }
+        else
+        {
+            /* An RX error invalidates the current command line. */
+            emergencyMatchIndex = 0U;
+            emergencyLineInvalid = 1U;
         }
     }
 }
