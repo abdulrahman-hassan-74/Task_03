@@ -102,6 +102,10 @@ static volatile TelemetryState_t telemetryState =
     0U
 };
 
+
+/* CPU load in percent (filled in by the load-measurement code later). */
+static volatile uint32 cpuLoadPercent = 0U;
+
 /* =========================================================
  * Function Prototypes
  * ========================================================= */
@@ -737,11 +741,12 @@ static void TelemetryTask(void *argument)
 {
     TickType_t lastWakeTime;
     TemperatureSnapshot_t snapshot;
-    char telemetry[192];
+    char telemetry[96];
 
     float localCoolingDemand;
     SystemMode_t localSystemMode;
     uint32 localFaultCounter;
+    uint32 localCpuLoad;
 
     (void)argument;
     lastWakeTime = xTaskGetTickCount();
@@ -752,45 +757,38 @@ static void TelemetryTask(void *argument)
         {
             if ((snapshot.maxChannel != INVALID_CHANNEL) &&
                 (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
-                (snapshot.validity[snapshot.maxChannel] != 0U))
-            {
+                (snapshot.validity[snapshot.maxChannel] != 0U)) {
                 /* Read shared telemetry data consistently. */
                 taskENTER_CRITICAL();
 
                 localCoolingDemand = telemetryState.coolingDemand;
                 localSystemMode = telemetryState.systemMode;
                 localFaultCounter = telemetryState.faultCounter;
-
+                localCpuLoad = cpuLoadPercent;
                 taskEXIT_CRITICAL();
 
                 /* Format complete telemetry message. */
-                (void)snprintf(
-                    telemetry,
-                    sizeof(telemetry),
-                    "TEL,TS=%lu,T0=%d,V0=%u,T1=%d,V1=%u,T2=%d,V2=%u,T3=%d,V3=%u,MAX=%d,CH=%u,MODE=%s,DEMAND=%.1f,FAULTS=%lu\r\n",
-                    (unsigned long)snapshot.timestamp,
-                    (int)snapshot.temperature[0],
-                    (unsigned int)snapshot.validity[0],
-                    (int)snapshot.temperature[1],
-                    (unsigned int)snapshot.validity[1],
-                    (int)snapshot.temperature[2],
-                    (unsigned int)snapshot.validity[2],
-                    (int)snapshot.temperature[3],
-                    (unsigned int)snapshot.validity[3],
-                    (int)snapshot.maxTemperature,
-                    (unsigned int)(snapshot.maxChannel + 1U),
-                    (localSystemMode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL",
-                    (double)localCoolingDemand,
-                    (unsigned long)localFaultCounter
-                );
-            }
-            else
-            {
-                (void)snprintf(
+            } else {
+                (void) snprintf(
                     telemetry,
                     sizeof(telemetry),
                     "TEL,TS=%lu,NO_VALID_CHANNEL\r\n",
-                    (unsigned long)snapshot.timestamp
+                    (unsigned long) snapshot.timestamp
+                );
+                (void)snprintf(
+                    telemetry,
+                    sizeof(telemetry),
+                    "TEL,%lu,%d,%d,%d,%d,%d,%u,%lu,%s,%lu\r\n",
+                    (unsigned long)snapshot.timestamp,
+                    snapshot.validity[0] ? (int)snapshot.temperature[0] : -1,
+                    snapshot.validity[1] ? (int)snapshot.temperature[1] : -1,
+                    snapshot.validity[2] ? (int)snapshot.temperature[2] : -1,
+                    snapshot.validity[3] ? (int)snapshot.temperature[3] : -1,
+                    (int)snapshot.maxTemperature,
+                    (unsigned int)localCoolingDemand,
+                    (unsigned long)localCpuLoad,
+                    (localSystemMode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL",
+                    (unsigned long)localFaultCounter
                 );
             }
 
