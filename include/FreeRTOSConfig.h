@@ -3,6 +3,13 @@
 
 #include "stm32f1xx.h"
 
+/* Run-time counter = CPU cycle counter (DWT), used to measure idle time. */
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() \
+    do { CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; \
+         DWT->CYCCNT = 0U; \
+         DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk; } while (0)
+#define portGET_RUN_TIME_COUNTER_VALUE()         (DWT->CYCCNT)
+
 /* main() updates SystemCoreClock after selecting the 8 MHz HSI. */
 #define configCPU_CLOCK_HZ                       (SystemCoreClock)
 #define configTICK_RATE_HZ                       1000U
@@ -19,7 +26,7 @@
  * Allocations are permanent: heap_1 does not support freeing memory. */
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
 #define configSUPPORT_STATIC_ALLOCATION          0
-#define configTOTAL_HEAP_SIZE                    (8U * 1024U)
+#define configTOTAL_HEAP_SIZE                    (10U * 1024U)
 
 #define configUSE_IDLE_HOOK                      0
 #define configUSE_TICK_HOOK                      0
@@ -35,11 +42,12 @@
 #define configUSE_QUEUE_SETS                     0
 #define configUSE_TASK_NOTIFICATIONS             1
 #define configUSE_TRACE_FACILITY                 0
-#define configGENERATE_RUN_TIME_STATS            0
+#define configGENERATE_RUN_TIME_STATS            1
 
 #define INCLUDE_vTaskDelay                       1
 #define INCLUDE_xTaskDelayUntil                  1
 #define INCLUDE_vTaskDelete                      0 /* heap_1 cannot free tasks. */
+#define INCLUDE_xTaskGetIdleTaskHandle           1
 
 /* STM32F103 implements four interrupt priority bits. ISRs calling FreeRTOS
  * FromISR APIs must use a numerical priority of 5 through 15. */

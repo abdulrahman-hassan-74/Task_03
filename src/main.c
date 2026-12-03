@@ -756,8 +756,9 @@ static void TelemetryTask(void *argument)
         if (xQueuePeek(snapshotQueue, &snapshot, 0U) == pdPASS)
         {
             if ((snapshot.maxChannel != INVALID_CHANNEL) &&
-                (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
-                (snapshot.validity[snapshot.maxChannel] != 0U)) {
+    (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
+    (snapshot.validity[snapshot.maxChannel] != 0U))
+            {
                 /* Read shared telemetry data consistently. */
                 taskENTER_CRITICAL();
 
@@ -765,16 +766,10 @@ static void TelemetryTask(void *argument)
                 localSystemMode = telemetryState.systemMode;
                 localFaultCounter = telemetryState.faultCounter;
                 localCpuLoad = cpuLoadPercent;
+
                 taskEXIT_CRITICAL();
 
                 /* Format complete telemetry message. */
-            } else {
-                (void) snprintf(
-                    telemetry,
-                    sizeof(telemetry),
-                    "TEL,TS=%lu,NO_VALID_CHANNEL\r\n",
-                    (unsigned long) snapshot.timestamp
-                );
                 (void)snprintf(
                     telemetry,
                     sizeof(telemetry),
@@ -789,6 +784,15 @@ static void TelemetryTask(void *argument)
                     (unsigned long)localCpuLoad,
                     (localSystemMode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL",
                     (unsigned long)localFaultCounter
+                );
+            }
+            else
+            {
+                (void)snprintf(
+                    telemetry,
+                    sizeof(telemetry),
+                    "TEL,TS=%lu,NO_VALID_CHANNEL\r\n",
+                    (unsigned long)snapshot.timestamp
                 );
             }
 
