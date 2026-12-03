@@ -2,10 +2,15 @@
 #include "Rcc_Private.h"
 #include "stm32f1xx.h"
 
+/* NOTE: stm32f1xx.h defines its own SET_BIT/CLEAR_BIT/READ_BIT macros that take
+ * a bit MASK, not a bit POSITION. This file therefore does not use those names;
+ * all bit operations below are written out explicitly.
+ */
+
 #define RCC_HSE_STARTUP_TIMEOUT 0x5000UL
 
 /* System clock setup:
- *  - 8 MHz HSE crystal present : PLL = HSE x 9      = 72 MHz
+ *  - 8 MHz HSE crystal present : PLL = HSE x 9        = 72 MHz
  *  - HSE missing / not starting: PLL = (HSI / 2) x 16 = 64 MHz (HSI limit)
  * HCLK = SYSCLK, APB2 = HCLK, APB1 = HCLK / 2, ADC clock = PCLK2 / 6.
  * Callers must run SystemCoreClockUpdate() afterwards.
@@ -16,11 +21,11 @@ void Rcc_Init(void)
     uint32_t pllConfig;
 
     /* Make sure we are running from HSI before changing anything. */
-    SET_BIT(RCC_CR, 0); /* HSION */
-    while (READ_BIT(RCC_CR, 1) == 0U) { } /* HSIRDY */
+    RCC->CR |= RCC_CR_HSION;
+    while ((RCC->CR & RCC_CR_HSIRDY) == 0U) { }
 
-    RCC_CFGR &= ~0x3UL; /* SW=00: select HSI */
-    while ((RCC_CFGR & 0xCUL) != 0U) { } /* SWS=00: HSI selected */
+    RCC->CFGR &= ~RCC_CFGR_SW;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI) { }
 
     /* Try the external 8 MHz crystal. */
     RCC->CR |= RCC_CR_HSEON;
@@ -59,15 +64,15 @@ void Rcc_Enable(uint8 PeripheralId)
 
     switch (BusId) {
         case RCC_AHB:
-            SET_BIT(RCC_AHBENR, PeripheralBitPosition);
+            RCC_AHBENR |= (1UL << PeripheralBitPosition);
             (void)RCC_AHBENR;
             break;
         case RCC_APB1:
-            SET_BIT(RCC_APB1ENR, PeripheralBitPosition);
+            RCC_APB1ENR |= (1UL << PeripheralBitPosition);
             (void)RCC_APB1ENR;
             break;
         case RCC_APB2:
-            SET_BIT(RCC_APB2ENR, PeripheralBitPosition);
+            RCC_APB2ENR |= (1UL << PeripheralBitPosition);
             (void)RCC_APB2ENR;
             break;
         default:
@@ -82,13 +87,13 @@ void Rcc_Disable(uint8 PeripheralId)
 
     switch (BusId) {
         case RCC_AHB:
-            CLEAR_BIT(RCC_AHBENR, PeripheralBitPosition);
+            RCC_AHBENR &= ~(1UL << PeripheralBitPosition);
             break;
         case RCC_APB1:
-            CLEAR_BIT(RCC_APB1ENR, PeripheralBitPosition);
+            RCC_APB1ENR &= ~(1UL << PeripheralBitPosition);
             break;
         case RCC_APB2:
-            CLEAR_BIT(RCC_APB2ENR, PeripheralBitPosition);
+            RCC_APB2ENR &= ~(1UL << PeripheralBitPosition);
             break;
         default:
             break;
