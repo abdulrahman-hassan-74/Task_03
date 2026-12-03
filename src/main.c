@@ -106,6 +106,36 @@ static volatile TelemetryState_t telemetryState =
 /* CPU load in percent (filled in by the load-measurement code later). */
 static volatile uint32 cpuLoadPercent = 0U;
 
+/* Release-gap measurement (read in the debugger / quote in the README).
+ * Gaps are in ticks (1 tick = 1 ms). Unsigned subtraction is tick-wrap safe.
+ * To restart a measurement set min = 0xFFFFFFFF, max = 0 and seen = 0. */
+typedef struct
+{
+    uint32 last;
+    uint32 min;
+    uint32 max;
+    uint8 seen;
+} ReleaseGap_t;
+
+volatile ReleaseGap_t acqGap = { 0U, 0xFFFFFFFFU, 0U, 0U };
+volatile ReleaseGap_t ctlGap = { 0U, 0xFFFFFFFFU, 0U, 0U };
+
+static void RecordReleaseGap(volatile ReleaseGap_t *gapState)
+{
+    uint32 now = (uint32)xTaskGetTickCount();
+
+    if (gapState->seen != 0U)
+    {
+        uint32 gap = now - gapState->last;
+
+        if (gap < gapState->min) { gapState->min = gap; }
+        if (gap > gapState->max) { gapState->max = gap; }
+    }
+
+    gapState->seen = 1U;
+    gapState->last = now;
+}
+
 /* =========================================================
  * Function Prototypes
  * ========================================================= */
@@ -127,13 +157,6 @@ static void UartEmergencyCallback(void);
 static void UartEmergencyBookkeeping(void);
 
 static void Error_Handler(void);
-
-static void FormatChannel(
-    char *buffer,
-    uint8 channel,
-    uint8 validity,
-    float temperature
-);
 
 /* =========================================================
  * Main
@@ -298,6 +321,32 @@ void ADC1_2_IRQHandler(void)
  * Application Initialization
  * ========================================================= */
 
+/* Stress injection for the L1-QA3 stress test.
+ * 0 = off (normal run). Set e.g. 60U to burn about 60 % of every 10 ms. */
+#define STRESS_LOAD_PERCENT   0U
+
+#if (STRESS_LOAD_PERCENT > 0U)
+static void StressTask(void *argument)
+{
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    uint32 burnCycles = (SystemCoreClock / 10000U) * STRESS_LOAD_PERCENT;
+
+    (void)argument;
+
+    for (;;)
+    {
+        uint32 start = DWT->CYCCNT;
+
+        while ((uint32)(DWT->CYCCNT - start) < burnCycles)
+        {
+            /* Burn CPU time. */
+        }
+
+        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(10U));
+    }
+}
+#endif
+
 static void App_Init(void)
 {
     BaseType_t status;
@@ -415,6 +464,22 @@ static void App_Init(void)
     {
         Error_Handler();
     }
+
+#if (STRESS_LOAD_PERCENT > 0U)
+    status = xTaskCreate(
+        StressTask,
+        "Stress",
+        128U,
+        NULL,
+        tskIDLE_PRIORITY + 1U,
+        NULL
+    );
+
+    if (status != pdPASS)
+    {
+        Error_Handler();
+    }
+#endif
 }
 
 /* =========================================================
@@ -443,6 +508,8 @@ static void AcquisitionTask(void *argument)
     for (;;)
     {
         TemperatureSnapshot_t snapshot = {0};
+
+        RecordReleaseGap(&acqGap);
         uint32 adcValue;
         uint8 maxFound = 0U;
         uint8 i;
@@ -569,6 +636,8 @@ static void ControlTask(void *argument)
 
     for (;;)
     {
+        RecordReleaseGap(&ctlGap);
+
         if (xQueuePeek(snapshotQueue, &snapshot, 0U) == pdPASS)
         {
             if ((snapshot.maxChannel != INVALID_CHANNEL) &&
@@ -748,16 +817,43 @@ static void TelemetryTask(void *argument)
     uint32 localFaultCounter;
     uint32 localCpuLoad;
 
+    uint32 lastIdleCount = 0U;
+    uint32 lastTotalCount = 0U;
+
     (void)argument;
     lastWakeTime = xTaskGetTickCount();
 
     for (;;)
     {
+        /* CPU load over the last period: 100 % - idle share (DWT cycles). */
+        {
+            uint32 idleNow  = (uint32)ulTaskGetIdleRunTimeCounter();
+            uint32 totalNow = (uint32)portGET_RUN_TIME_COUNTER_VALUE();
+            uint32 dIdle    = idleNow - lastIdleCount;
+            uint32 dTotal   = totalNow - lastTotalCount;
+            uint32 unit     = dTotal / 100U;
+
+            lastIdleCount  = idleNow;
+            lastTotalCount = totalNow;
+
+            if (unit != 0U)
+            {
+                uint32 idlePercent = dIdle / unit;
+
+                if (idlePercent > 100U)
+                {
+                    idlePercent = 100U;
+                }
+
+                cpuLoadPercent = 100U - idlePercent;
+            }
+        }
+
         if (xQueuePeek(snapshotQueue, &snapshot, 0U) == pdPASS)
         {
             if ((snapshot.maxChannel != INVALID_CHANNEL) &&
-    (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
-    (snapshot.validity[snapshot.maxChannel] != 0U))
+                (snapshot.maxChannel < TEMP_CHANNELS_COUNT) &&
+                (snapshot.validity[snapshot.maxChannel] != 0U))
             {
                 /* Read shared telemetry data consistently. */
                 taskENTER_CRITICAL();
@@ -769,7 +865,8 @@ static void TelemetryTask(void *argument)
 
                 taskEXIT_CRITICAL();
 
-                /* Format complete telemetry message. */
+                /* TEL,<ms>,<t0>,<t1>,<t2>,<t3>,<max>,<demand %>,<cpu %>,<mode>,<faults>
+                 * A temperature of -1 means that channel is invalid. */
                 (void)snprintf(
                     telemetry,
                     sizeof(telemetry),
@@ -1070,51 +1167,17 @@ static void EmergencyFault(void)
 }
 
 /* =========================================================
- * Format Channel
- * ========================================================= */
-
-static void FormatChannel(
-    char *buffer,
-    uint8 channel,
-    uint8 validity,
-    float temperature
-)
-{
-    if (validity != 0U)
-    {
-        (void)snprintf(
-            buffer,
-            8U,
-            "%u:%3dC",
-            (unsigned int)channel,
-            (int)temperature
-        );
-    }
-    else
-    {
-        (void)snprintf(
-            buffer,
-            8U,
-            "%u: --C",
-            (unsigned int)channel
-        );
-    }
-}
-
-/* =========================================================
  * LCD Display Task
  * Period: 250ms
+ * Line 1: mode and maximum temperature
+ * Line 2: cooling demand and the channel that holds the maximum
  * ========================================================= */
 
 static void LcdDisplayTask(void *argument)
 {
     TemperatureSnapshot_t snapshot;
-
-    char channel0[8];
-    char channel1[8];
-    char channel2[8];
-    char channel3[8];
-
+    SystemMode_t mode;
+    float demand;
     char line1[17];
     char line2[17];
 
@@ -1127,13 +1190,28 @@ static void LcdDisplayTask(void *argument)
         /* Read latest snapshot without removing it from the queue. */
         if (xQueuePeek(snapshotQueue, &snapshot, 0U) == pdPASS)
         {
-            FormatChannel(channel0, 0U, snapshot.validity[0], snapshot.temperature[0]);
-            FormatChannel(channel1, 1U, snapshot.validity[1], snapshot.temperature[1]);
-            FormatChannel(channel2, 2U, snapshot.validity[2], snapshot.temperature[2]);
-            FormatChannel(channel3, 3U, snapshot.validity[3], snapshot.temperature[3]);
+            taskENTER_CRITICAL();
+            demand = telemetryState.coolingDemand;
+            mode = telemetryState.systemMode;
+            taskEXIT_CRITICAL();
 
-            (void)snprintf(line1, sizeof(line1), "%s %s", channel0, channel1);
-            (void)snprintf(line2, sizeof(line2), "%s %s", channel2, channel3);
+            if ((snapshot.maxChannel != INVALID_CHANNEL) &&
+                (snapshot.maxChannel < TEMP_CHANNELS_COUNT))
+            {
+                (void)snprintf(line1, sizeof(line1), "%-6s  MAX:%3dC",
+                               (mode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL",
+                               (int)snapshot.maxTemperature);
+                (void)snprintf(line2, sizeof(line2), "DEMAND:%3u%%  CH%u",
+                               (unsigned int)demand,
+                               (unsigned int)snapshot.maxChannel);
+            }
+            else
+            {
+                (void)snprintf(line1, sizeof(line1), "%-6s  MAX: --C",
+                               (mode == SYSTEM_MODE_FAULT) ? "FAULT" : "NORMAL");
+                (void)snprintf(line2, sizeof(line2), "DEMAND:%3u%%  CH-",
+                               (unsigned int)demand);
+            }
 
             Lcd_SetCursor(0U, 0U);
             Lcd_WriteString(line1);
@@ -1155,8 +1233,13 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     if (GPIO_Pin == FAULT_BUTTON_PIN)
     {
-        /* Latch the fault so ControlTask cannot turn Relay1 OFF. */
-        faultActive = 1U;
+        /* Latch the fault so ControlTask cannot turn Relay1 OFF, and ask
+         * UartCommandTask to update the mode and fault counter. */
+        if (faultActive == 0U)
+        {
+            faultActive = 1U;
+            uartEmergencyBookkeepingPending = 1U;
+        }
 
         /* Emergency outputs must be asserted immediately. */
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_SET); /* Relay1 */
