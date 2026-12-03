@@ -1,8 +1,8 @@
-
 #include "Usart.h"
 #include "Usart_Private.h"
 #include "Gpio.h"
 #include "Rcc.h"
+#include "stm32f1xx.h"
 
 #include <stddef.h>
 
@@ -17,6 +17,17 @@ static volatile uint8 rxBuffer[USART1_RX_BUFFER_SIZE];
 static volatile uint8 rxHead = 0U;
 static volatile uint8 rxTail = 0U;
 static volatile uint8 rxOverflow = 0U;
+
+/* TX ring buffer (power of 2, one slot reserved -> 255 usable bytes).
+ * Producers (tasks) only advance txHead; the USART1 ISR only advances txTail.
+ * Producers must be serialized by the caller (e.g. a mutex).
+ */
+#define USART1_TX_BUFFER_SIZE  256U
+#define USART1_TX_BUFFER_MASK  (USART1_TX_BUFFER_SIZE - 1U)
+
+static volatile uint8  txBuffer[USART1_TX_BUFFER_SIZE];
+static volatile uint32 txHead = 0U;
+static volatile uint32 txTail = 0U;
 
 /* Bounded recognizer for the exact emergency command line. */
 #define USART1_EMERGENCY_COMMAND "INJECT_FAULT"
@@ -61,7 +72,8 @@ static void Usart1_CheckEmergencyCommand(uint8 receivedByte)
 }
 
 
-/* Called once during system initialization. */
+/* Called once during system initialization.
+ * Rcc_Init() and SystemCoreClockUpdate() must have run before this. */
 void Usart1_Init(void)
 {
     Rcc_Enable(RCC_GPIOA);
@@ -73,6 +85,8 @@ void Usart1_Init(void)
     rxHead = 0U;
     rxTail = 0U;
     rxOverflow = 0U;
+    txHead = 0U;
+    txTail = 0U;
     emergencyMatchIndex = 0U;
     emergencyLineInvalid = 0U;
 
@@ -80,9 +94,9 @@ void Usart1_Init(void)
     USART1->CR2 = 0U;
     USART1->CR3 = 0U;
 
-    /* PCLK2 = 8 MHz, baud rate = 9600. */
+    /* PCLK2 = HCLK = SystemCoreClock (APB2 prescaler = /1), 9600 baud. */
     USART1->BRR =
-        (RCC_HSI_FREQUENCY + USART1_BAUD_RATE / 2UL)
+        (SystemCoreClock + USART1_BAUD_RATE / 2UL)
         / USART1_BAUD_RATE;
 
     /* Clear pending receive flags. */
@@ -95,7 +109,8 @@ void Usart1_Init(void)
     NVIC_SetPriority(USART1_IRQn, 5U);
     NVIC_EnableIRQ(USART1_IRQn);
 
-    /* Enable USART, transmitter, receiver and RX interrupt. */
+    /* Enable USART, transmitter, receiver and RX interrupt.
+     * The TXE interrupt is enabled only while there is data to send. */
     USART1->CR1 =
         USART_CR1_TE |
         USART_CR1_RE |
@@ -104,40 +119,58 @@ void Usart1_Init(void)
 }
 
 
-/* Transmit one byte. */
-uint8 Usart1_TransmitByte(uint8 Byte)
+/* Queue len bytes for transmission: all or nothing, never blocks.
+ * Returns Tx_OK if queued, Tx_NOK if the TX buffer lacks space. */
+static uint8 Usart1_QueueBytes(const uint8 *data, uint32 len)
 {
-    if ((USART1->SR & USART_SR_TXE) == 0U)
+    uint32 head;
+    uint32 freeSpace;
+    uint32 i;
+
+    head = txHead;
+    freeSpace = (txTail - head - 1U) & USART1_TX_BUFFER_MASK;
+
+    if (len > freeSpace)
     {
         return Tx_NOK;
     }
 
-    USART1->DR = Byte;
-
-    while ((USART1->SR & USART_SR_TC) == 0U)
+    for (i = 0U; i < len; i++)
     {
-        /* Wait until transmission is complete. */
+        txBuffer[head] = data[i];
+        head = (head + 1U) & USART1_TX_BUFFER_MASK;
     }
+
+    txHead = head;                      /* publish after the data is written */
+    USART1->CR1 |= USART_CR1_TXEIE;     /* ISR drains the buffer */
 
     return Tx_OK;
 }
 
 
-/* Transmit a null-terminated string. */
-void Usart1_TransmitString(const char *Str)
+/* Transmit one byte (queued, non-blocking). */
+uint8 Usart1_TransmitByte(uint8 Byte)
 {
+    return Usart1_QueueBytes(&Byte, 1U);
+}
+
+
+/* Transmit a null-terminated string (queued, non-blocking, all or nothing). */
+uint8 Usart1_TransmitString(const char *Str)
+{
+    uint32 len = 0U;
+
     if (Str == NULL)
     {
-        return;
+        return Tx_NOK;
     }
 
-    while (*Str != '\0')
+    while (Str[len] != '\0')
     {
-        if (Usart1_TransmitByte((uint8)*Str) == Tx_OK)
-        {
-            ++Str;
-        }
+        len++;
     }
+
+    return Usart1_QueueBytes((const uint8 *)Str, len);
 }
 
 
@@ -195,8 +228,10 @@ uint8 Usart1_RecieveByte(void)
 
 
 /* USART1 interrupt handler.
- * RX buffering is retained. A bounded recognizer also detects the exact
- * INJECT_FAULT line and invokes the registered emergency callback.
+ * RX: buffering is retained, and a bounded recognizer detects the exact
+ *     INJECT_FAULT line and invokes the registered emergency callback.
+ * TX: run-to-completion state machine, one byte per TXE interrupt
+ *     (IDLE: TXEIE off / SENDING: TXEIE on until the buffer is empty).
  */
 void USART1_IRQHandler(void)
 {
@@ -243,6 +278,27 @@ void USART1_IRQHandler(void)
             /* An RX error invalidates the current command line. */
             emergencyMatchIndex = 0U;
             emergencyLineInvalid = 1U;
+        }
+    }
+
+    /* TX step: send one byte, or go idle when the buffer is empty. */
+    if (((USART1->CR1 & USART_CR1_TXEIE) != 0U) &&
+        ((status & USART_SR_TXE) != 0U))
+    {
+        if (txTail != txHead)
+        {
+            USART1->DR = txBuffer[txTail];
+            txTail = (txTail + 1U) & USART1_TX_BUFFER_MASK;
+        }
+        else
+        {
+            USART1->CR1 &= ~USART_CR1_TXEIE;
+
+            /* A producer may have queued data just before TXEIE was cleared. */
+            if (txTail != txHead)
+            {
+                USART1->CR1 |= USART_CR1_TXEIE;
+            }
         }
     }
 }

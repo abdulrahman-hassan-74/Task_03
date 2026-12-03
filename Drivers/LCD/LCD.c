@@ -2,34 +2,46 @@
 // Created by ahmed on 2026-11-30.
 //
 
-#include "Lcd.h"
+#include "LCD.h"
 #include "Gpio.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "stm32f1xx.h"
+
+#include <stddef.h>
 
 /* Private functions */
 static void Lcd_EnablePulse(void);
 static void Lcd_SendNibble(uint8 nibble);
 static void Lcd_SendByte(uint8 data, uint8 isData);
 static void Lcd_DelayMs(uint32 delay);
+static void Lcd_DelayUs(uint32 us);
 
-/* Delay must only be called from a task context */
+/* Millisecond delay must only be called from a task context */
 static void Lcd_DelayMs(uint32 delay)
 {
     vTaskDelay(pdMS_TO_TICKS(delay));
 }
 
+/* Microsecond delay based on the DWT cycle counter, so it stays correct at
+ * any CPU clock. The counter is enabled in Lcd_Init(). */
+static void Lcd_DelayUs(uint32 us)
+{
+    uint32 start = DWT->CYCCNT;
+    uint32 cycles = us * (SystemCoreClock / 1000000UL);
+
+    while ((uint32)(DWT->CYCCNT - start) < cycles)
+    {
+        /* Busy wait. */
+    }
+}
+
 static void Lcd_EnablePulse(void)
 {
     Gpio_WritePin(LCD_EN_PORT, LCD_EN_PIN, HIGH);
-
-    /* Short enable pulse */
-    for (volatile uint32 i = 0U; i < 20U; i++)
-    {
-        __asm volatile ("nop");
-    }
-
+    Lcd_DelayUs(2U);                       /* EN high time (min 450 ns) */
     Gpio_WritePin(LCD_EN_PORT, LCD_EN_PIN, LOW);
+    Lcd_DelayUs(2U);                       /* EN low time before next nibble */
 }
 
 static void Lcd_SendNibble(uint8 nibble)
@@ -59,10 +71,17 @@ static void Lcd_SendByte(uint8 data, uint8 isData)
 
     /* Then lower nibble */
     Lcd_SendNibble(data & 0x0FU);
+
+    /* Most HD44780 commands/data need about 37-40 us to complete. */
+    Lcd_DelayUs(50U);
 }
 
 void Lcd_Init(void)
 {
+    /* Enable the DWT cycle counter used by Lcd_DelayUs(). */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
     /* Configure control pins */
     Gpio_Init(LCD_RS_PORT, LCD_RS_PIN,
               GPIO_OUTPUT, GPIO_PUSH_PULL);
@@ -122,7 +141,7 @@ void Lcd_Init(void)
 void Lcd_Clear(void)
 {
     Lcd_SendByte(0x01U, 0U);
-    Lcd_DelayMs(2U);
+    Lcd_DelayMs(2U);                       /* Clear needs about 1.52 ms */
 }
 
 void Lcd_SetCursor(uint8 row, uint8 column)
