@@ -1,4 +1,4 @@
-#include "Pwm.h"
+#include "PWM.h"
 #include "stm32f1xx_hal.h"
 
 #define PWM_FREQUENCY_HZ       1000U

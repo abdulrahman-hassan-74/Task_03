@@ -105,6 +105,9 @@ static volatile TelemetryState_t telemetryState =
 
 /* CPU load in percent (filled in by the load-measurement code later). */
 static volatile uint32 cpuLoadPercent = 0U;
+/* L1-QA2: releases that were already late when the task finished. */
+volatile uint32 acqDeadlineMisses = 0U;
+volatile uint32 ctlDeadlineMisses = 0U;
 
 /* Release-gap measurement (read in the debugger / quote in the README).
  * Gaps are in ticks (1 tick = 1 ms). Unsigned subtraction is tick-wrap safe.
@@ -168,6 +171,8 @@ int main(void)
 
     Rcc_Init();
     SystemCoreClockUpdate();
+
+    (void)HAL_InitTick(TICK_INT_PRIORITY);
 
     Rcc_Enable(RCC_GPIOA);
     Rcc_Enable(RCC_GPIOB);
@@ -308,6 +313,21 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef *hadc)
     }
 }
 
+
+extern void xPortSysTickHandler(void);
+
+void SysTick_Handler(void)
+{
+    HAL_IncTick();
+
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+    {
+        xPortSysTickHandler();
+    }
+}
+
+
+
 /* =========================================================
  * ADC Interrupt Handler
  * ========================================================= */
@@ -323,7 +343,7 @@ void ADC1_2_IRQHandler(void)
 
 /* Stress injection for the L1-QA3 stress test.
  * 0 = off (normal run). Set e.g. 60U to burn about 60 % of every 10 ms. */
-#define STRESS_LOAD_PERCENT   0U
+#define STRESS_LOAD_PERCENT   97U
 
 #if (STRESS_LOAD_PERCENT > 0U)
 static void StressTask(void *argument)
@@ -614,10 +634,10 @@ static void AcquisitionTask(void *argument)
         (void)xQueueOverwrite(snapshotQueue, &snapshot);
 
         /* Wait until next 10ms period. */
-        vTaskDelayUntil(
-            &lastWakeTime,
-            pdMS_TO_TICKS(ACQUISITION_PERIOD_MS)
-        );
+        if (xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(ACQUISITION_PERIOD_MS)) == pdFALSE)
+        {
+            acqDeadlineMisses++;
+        }
     }
 }
 
@@ -706,10 +726,10 @@ static void ControlTask(void *argument)
             }
         }
 
-        vTaskDelayUntil(
-            &lastWakeTime,
-            pdMS_TO_TICKS(CONTROL_PERIOD_MS)
-        );
+        if (xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(CONTROL_PERIOD_MS)) == pdFALSE)
+        {
+            ctlDeadlineMisses++;
+        }
     }
 }
 

@@ -46,6 +46,7 @@
 
 #define INCLUDE_vTaskDelay                       1
 #define INCLUDE_xTaskDelayUntil                  1
+#define INCLUDE_xTaskGetSchedulerState           1
 #define INCLUDE_vTaskDelete                      0 /* heap_1 cannot free tasks. */
 #define INCLUDE_xTaskGetIdleTaskHandle           1
 
@@ -62,7 +63,7 @@
 /* Use the handler names already installed in the STM32 startup vector table. */
 #define vPortSVCHandler                          SVC_Handler
 #define xPortPendSVHandler                       PendSV_Handler
-#define xPortSysTickHandler                      SysTick_Handler
+
 #define configCHECK_HANDLER_INSTALLATION         1
 
 /* Keep assertions active in every build configuration for manual debugging. */
