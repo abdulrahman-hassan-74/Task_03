@@ -80,6 +80,16 @@ static float coolingHighTemp = DEFAULT_COOLING_HIGH_TEMP;
 static volatile uint8 faultActive = 0U;
 static volatile uint8 uartEmergencyBookkeepingPending = 0U;
 
+/* Emergency response timing: configured for a 5ms deadline at 72MHz. */
+#define EMERGENCY_DEADLINE_MS       5U
+#define CPU_CLOCK_HZ                72000000UL
+#define EMERGENCY_DEADLINE_CYCLES   ((CPU_CLOCK_HZ / 1000UL) * EMERGENCY_DEADLINE_MS)
+
+volatile uint32 emergencyResponseTimeUs = 0U;
+volatile uint32 emergencyResponseCycles = 0U;
+volatile uint32 emergencyDeadlineMisses = 0U;
+volatile uint32 emergencyResponseSamples = 0U;
+
 /* System operating modes. */
 typedef enum
 {
@@ -156,8 +166,11 @@ static void UartTransmitString(const char *text);
 
 static void ProcessUartCommand(const char *command);
 static void EmergencyFault(void);
+static uint8 ClearFault(void);
 static void UartEmergencyCallback(void);
 static void UartEmergencyBookkeeping(void);
+static void EmergencyResponseMeasurementInit(void);
+static void EmergencyResponseMeasurementStop(uint32 startCycles);
 
 static void Error_Handler(void);
 
@@ -205,6 +218,9 @@ int main(void)
         GPIO_PUSH_PULL
     );
     Gpio_WritePin(PANDA_RED2_PORT, PANDA_RED2_PIN, LOW);
+
+    /* Enable DWT cycle counter for deadline instrumentation. */
+    EmergencyResponseMeasurementInit();
 
     /* Register callback before enabling the USART1 RX interrupt. */
     Usart1_SetEmergencyCallback(UartEmergencyCallback);
@@ -343,7 +359,7 @@ void ADC1_2_IRQHandler(void)
 
 /* Stress injection for the L1-QA3 stress test.
  * 0 = off (normal run). Set e.g. 60U to burn about 60 % of every 10 ms. */
-#define STRESS_LOAD_PERCENT   97U
+#define STRESS_LOAD_PERCENT   0U
 
 #if (STRESS_LOAD_PERCENT > 0U)
 static void StressTask(void *argument)
@@ -929,6 +945,7 @@ static void TelemetryTask(void *argument)
  * SET_HIGH <value>
  * SET_SIM_CH <channel> <value>
  * INJECT_FAULT
+ * CLEAR_FAULT
  * ========================================================= */
 
 static uint8 ParseFloatValue(const char *text, float *value)
@@ -986,6 +1003,21 @@ static void ProcessUartCommand(const char *command)
         );
 
         UartTransmitString(response);
+        return;
+    }
+
+    /* Clear a latched emergency fault and return to normal control. */
+    if (strcmp(command, "CLEAR_FAULT") == 0)
+    {
+        if (ClearFault() != 0U)
+        {
+            UartTransmitString("ACK CLEAR_FAULT\\r\\n");
+        }
+        else
+        {
+            UartTransmitString("NACK NO_ACTIVE_FAULT\\r\\n");
+        }
+
         return;
     }
 
@@ -1131,8 +1163,30 @@ static void ProcessUartCommand(const char *command)
  * No RTOS API, mutex, formatting, or blocking operation is allowed here.
  * ========================================================= */
 
+static void EmergencyResponseMeasurementInit(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static void EmergencyResponseMeasurementStop(uint32 startCycles)
+{
+    uint32 elapsedCycles = (uint32)(DWT->CYCCNT - startCycles);
+
+    emergencyResponseCycles = elapsedCycles;
+    emergencyResponseTimeUs = elapsedCycles / (CPU_CLOCK_HZ / 1000000UL);
+    emergencyResponseSamples++;
+
+    if (elapsedCycles > EMERGENCY_DEADLINE_CYCLES)
+    {
+        emergencyDeadlineMisses++;
+    }
+}
+
 static void UartEmergencyCallback(void)
 {
+    uint32 startCycles = DWT->CYCCNT;
     if (faultActive == 0U)
     {
         faultActive = 1U;
@@ -1142,6 +1196,10 @@ static void UartEmergencyCallback(void)
     /* Assert emergency outputs immediately using atomic GPIO set registers. */
     GPIOB->BSRR = GPIO_PIN_5 | GPIO_PIN_4; /* Relay1 + buzzer */
     GPIOA->BSRR = GPIO_PIN_1;              /* Fault LED */
+
+
+    /* Stop timing after urgent GPIO outputs have been asserted. */
+    EmergencyResponseMeasurementStop(startCycles);
 }
 
 /* Runs in UartCommandTask context, not in interrupt context. */
@@ -1184,6 +1242,44 @@ static void EmergencyFault(void)
     Gpio_WritePin(PANDA_RED2_PORT, PANDA_RED2_PIN, HIGH);
 
     taskEXIT_CRITICAL();
+}
+
+/* =========================================================
+ * Clear a latched emergency fault
+ *
+ * Relay1 is intentionally NOT switched OFF here. ControlTask will
+ * resume normal relay control and update it on its next 50ms release.
+ * ========================================================= */
+
+static uint8 ClearFault(void)
+{
+    taskENTER_CRITICAL();
+
+    if (faultActive == 0U)
+    {
+        taskEXIT_CRITICAL();
+        return 0U;
+    }
+
+    /* Preserve the counter if an ISR fault's deferred bookkeeping
+     * has not yet been processed by UartCommandTask. */
+    if (uartEmergencyBookkeepingPending != 0U)
+    {
+        uartEmergencyBookkeepingPending = 0U;
+        telemetryState.faultCounter++;
+    }
+
+    faultActive = 0U;
+    telemetryState.systemMode = SYSTEM_MODE_NORMAL;
+
+    /* Clear alarm outputs. Relay1 remains ON until ControlTask
+     * applies the current temperature-based control decision. */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_RESET); /* Buzzer */
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET); /* Fault LED */
+
+    taskEXIT_CRITICAL();
+
+    return 1U;
 }
 
 /* =========================================================
@@ -1253,6 +1349,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     if (GPIO_Pin == FAULT_BUTTON_PIN)
     {
+        uint32 startCycles = DWT->CYCCNT;
+
         /* Latch the fault so ControlTask cannot turn Relay1 OFF, and ask
          * UartCommandTask to update the mode and fault counter. */
         if (faultActive == 0U)
@@ -1265,6 +1363,9 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_SET); /* Relay1 */
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET); /* Buzzer */
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_SET); /* Fault LED */
+
+        /* Stop timing after urgent outputs have been asserted. */
+        EmergencyResponseMeasurementStop(startCycles);
     }
 }
 
